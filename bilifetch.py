@@ -572,55 +572,74 @@ class BiliClient:
                 last_err = e
         raise RuntimeError("无法获取文件大小：%s" % (last_err or "服务端未返回 Content-Range"))
 
-    def _fetch_chunk(self, urls, path, start, end, referer, prog, should_stop=None, file_lock=None):
-        """下载一个 4MiB 分段，若当前镜像中断或限速，下一次重试立即无缝切换到备用 CDN 镜像并从已写偏移续传。"""
+    def _fetch_chunk(self, urls, path, start, end, referer, prog, should_stop=None,
+                     file_lock=None, already_written=0, on_written=None):
+        """下载一个 4MiB 分段，支持分段内任意字节偏移断点续传与备用 CDN 镜像无缝切换。"""
         if isinstance(urls, str):
             urls = [urls]
-        written = 0
+        need = end - start + 1
+        written = max(0, min(int(already_written or 0), need))
+        if written >= need:
+            return
+        last_reported = written
         max_attempts = max(6, min(10, len(urls) * 2))
-        for attempt in range(max_attempts):
-            if self._aborted or (should_stop and should_stop()):
-                raise Cancelled()
-            u = urls[attempt % len(urls)]
-            try:
-                resp = self.session.get(u, headers=self._range_headers(referer, start + written, end),
-                                        stream=True, timeout=(3.5, 4.0))
-                self._track(resp)
+        try:
+            for attempt in range(max_attempts):
+                if self._aborted or (should_stop and should_stop()):
+                    raise Cancelled()
+                u = urls[attempt % len(urls)]
                 try:
-                    if resp.status_code not in (200, 206):
-                        raise RuntimeError("HTTP %s" % resp.status_code)
-                    for chunk in resp.iter_content(1 << 16):
-                        if self._aborted or (should_stop and should_stop()):
-                            raise Cancelled()
-                        if not chunk:
-                            continue
-                        if file_lock is not None:
-                            with file_lock:
-                                if self._aborted or (should_stop and should_stop()):
-                                    raise Cancelled()
+                    resp = self.session.get(u, headers=self._range_headers(referer, start + written, end),
+                                            stream=True, timeout=(3.5, 4.0))
+                    self._track(resp)
+                    try:
+                        if resp.status_code not in (200, 206):
+                            raise RuntimeError("HTTP %s" % resp.status_code)
+                        if resp.status_code == 200 and (start + written) > 0:
+                            raise RuntimeError("服务端不支持 Range 续传 (HTTP 200)")
+                        for chunk in resp.iter_content(1 << 16):
+                            if self._aborted or (should_stop and should_stop()):
+                                raise Cancelled()
+                            if not chunk:
+                                continue
+                            remain = need - written
+                            if len(chunk) > remain:
+                                chunk = chunk[:remain]
+                            if file_lock is not None:
+                                with file_lock:
+                                    if self._aborted or (should_stop and should_stop()):
+                                        raise Cancelled()
+                                    with open(path, "r+b") as fp:
+                                        fp.seek(start + written)
+                                        fp.write(chunk)
+                            else:
                                 with open(path, "r+b") as fp:
                                     fp.seek(start + written)
                                     fp.write(chunk)
-                        else:
-                            with open(path, "r+b") as fp:
-                                fp.seek(start + written)
-                                fp.write(chunk)
-                        written += len(chunk)
-                        prog.add(len(chunk))
-                finally:
-                    self._untrack(resp)
-                    resp.close()
-                if written >= end - start + 1:
-                    return
-            except Cancelled:
-                raise
-            except Exception as e:
-                if self._aborted or (should_stop and should_stop()):
-                    raise Cancelled()
-                if attempt == max_attempts - 1:
-                    raise RuntimeError("分段 %d-%d 重试 %d 次仍失败：%s" % (start, end, max_attempts, e))
-                self._sleep_check(min(0.8, 0.15 * (attempt + 1)), should_stop)
-        raise RuntimeError("分段 %d-%d 下载不完整" % (start, end))
+                            written += len(chunk)
+                            prog.add(len(chunk))
+                            if on_written is not None and (written - last_reported >= (512 << 10) or written >= need):
+                                last_reported = written
+                                on_written(written, False)
+                            if written >= need:
+                                break
+                    finally:
+                        self._untrack(resp)
+                        resp.close()
+                    if written >= need:
+                        return
+                except Cancelled:
+                    raise
+                except Exception as e:
+                    if self._aborted or (should_stop and should_stop()):
+                        raise Cancelled()
+                    if attempt == max_attempts - 1:
+                        raise RuntimeError("分段 %d-%d 重试 %d 次仍失败：%s" % (start, end, max_attempts, e))
+                    self._sleep_check(min(0.8, 0.15 * (attempt + 1)), should_stop)
+            raise RuntimeError("分段 %d-%d 下载不完整" % (start, end))
+        finally:
+            if on_written is not None and written > 0:
+                on_written(written, True)
 
     def _download_split(self, urls, dest, referer, threads, on_progress=None, should_stop=None):
         if isinstance(urls, str):
@@ -628,47 +647,100 @@ class BiliClient:
         tmp = dest + ".part"
         state_file = dest + ".part.state"
         total, primary_url = self._total_size(urls, referer, should_stop=should_stop)
+
+        # 该流此前已经完整下好（例如音频流先下完、视频流暂停），直接复用不再重下
+        if os.path.isfile(dest) and os.path.getsize(dest) == total:
+            for p in (tmp, state_file):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            if on_progress and total:
+                on_progress(total, total)
+            return
+
         ordered_urls = [primary_url] + [u for u in urls if u != primary_url]
         n_chunks = (total + CHUNK_SIZE - 1) // CHUNK_SIZE
-
-        done_chunks = set()
-        if os.path.exists(state_file):
-            try:
-                with open(state_file) as fp:
-                    done_chunks = set(json.load(fp))
-            except Exception:
-                done_chunks = set()
-        if not os.path.exists(tmp) or os.path.getsize(tmp) != total:
-            with open(tmp, "wb") as fp:
-                fp.truncate(total)
-            done_chunks = set()
-
         ranges = []
         for i in range(n_chunks):
             start = i * CHUNK_SIZE
             end = min(total - 1, start + CHUNK_SIZE - 1)
             ranges.append((i, start, end))
+        chunk_lens = {i: (end - start + 1) for i, start, end in ranges}
 
-        prog = Progress(total, already=sum(end - start + 1 for i, start, end in ranges
-                                           if i in done_chunks),
-                        callback=on_progress)
+        # 加载字节级续传进度（兼容旧版 [0, 1, ...] 列表格式）
+        chunk_written = {}
+        if os.path.exists(state_file):
+            try:
+                with open(state_file, "r", encoding="utf-8") as fp:
+                    raw = json.load(fp)
+                if isinstance(raw, list):
+                    for idx in raw:
+                        idx = int(idx)
+                        if idx in chunk_lens:
+                            chunk_written[idx] = chunk_lens[idx]
+                elif isinstance(raw, dict) and raw.get("total") == total and raw.get("chunk_size") == CHUNK_SIZE:
+                    for k, v in (raw.get("chunks") or {}).items():
+                        idx = int(k)
+                        if idx in chunk_lens:
+                            w = max(0, min(int(v), chunk_lens[idx]))
+                            if w > 0:
+                                chunk_written[idx] = w
+            except Exception:
+                chunk_written = {}
+        if not os.path.exists(tmp) or os.path.getsize(tmp) != total:
+            with open(tmp, "wb") as fp:
+                fp.truncate(total)
+            chunk_written = {}
+
+        already = sum(chunk_written.get(i, 0) for i in chunk_lens)
+        prog = Progress(total, already=already, callback=on_progress)
         state_lock = threading.Lock()
         file_lock = threading.Lock()
+        last_save = [0.0]
+
+        def _flush_state(force=False):
+            now = time.monotonic()
+            if not force and (now - last_save[0]) < 0.35:
+                return
+            last_save[0] = now
+            tmp_state = state_file + ".tmp"
+            payload = {
+                "total": total,
+                "chunk_size": CHUNK_SIZE,
+                "chunks": {str(k): v for k, v in chunk_written.items() if v > 0},
+            }
+            try:
+                with open(tmp_state, "w", encoding="utf-8") as fp:
+                    json.dump(payload, fp, separators=(",", ":"))
+                os.replace(tmp_state, state_file)
+            except OSError:
+                pass
 
         def task(item):
             i, start, end = item
-            if i in done_chunks:
+            need = end - start + 1
+            prev = chunk_written.get(i, 0)
+            if prev >= need:
                 return
-            self._fetch_chunk(ordered_urls, tmp, start, end, referer, prog, should_stop, file_lock=file_lock)
+
+            def _on_written(w, force):
+                with state_lock:
+                    if w > chunk_written.get(i, 0):
+                        chunk_written[i] = min(w, need)
+                    _flush_state(force=force)
+
+            self._fetch_chunk(ordered_urls, tmp, start, end, referer, prog, should_stop,
+                              file_lock=file_lock, already_written=prev, on_written=_on_written)
             with state_lock:
+                chunk_written[i] = need
+                _flush_state(force=True)
                 if self._aborted or (should_stop and should_stop()):
                     raise Cancelled()
-                done_chunks.add(i)
-                with open(state_file, "w") as fp:
-                    json.dump(sorted(done_chunks), fp)
 
         from concurrent.futures import as_completed
-        pending_ranges = [r for r in ranges if r[0] not in done_chunks]
+        pending_ranges = [r for r in ranges if chunk_written.get(r[0], 0) < (r[2] - r[1] + 1)]
         if pending_ranges:
             ex = ThreadPoolExecutor(max(1, min(threads, 32)))
             try:
@@ -676,9 +748,13 @@ class BiliClient:
                 for fut in as_completed(futs):
                     if self._aborted or (should_stop and should_stop()):
                         self.cancel()
+                        with state_lock:
+                            _flush_state(force=True)
                         raise Cancelled()
                     fut.result()
             except BaseException:
+                with state_lock:
+                    _flush_state(force=True)
                 try:
                     ex.shutdown(wait=False, cancel_futures=True)
                 except TypeError:
@@ -688,11 +764,17 @@ class BiliClient:
                 ex.shutdown(wait=True)
 
         if self._aborted or (should_stop and should_stop()):
+            with state_lock:
+                _flush_state(force=True)
             raise Cancelled()
         prog.finish()
         os.replace(tmp, dest)
-        if os.path.exists(state_file):
-            os.remove(state_file)
+        for p in (state_file, state_file + ".tmp"):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
 
 def human(n):
@@ -720,6 +802,9 @@ class Progress:
         self.last_cb = 0.0
         self.t0 = time.time()
         self.callback = callback
+        if self.callback and self.total and already > 0:
+            self.last_cb = self.t0
+            self.callback(self.done, self.total)
 
     def add(self, n):
         with self.lock:
@@ -882,9 +967,10 @@ def download_episode(client, bvid, cid, name, out_dir, quality=0, threads=16, cd
             with prog_lock:
                 pstate[key + "_done"] = done
                 pstate[key + "_total"] = total
+                ready = (pstate["v_total"] > 0 and pstate["a_total"] > 0) if astream else (pstate["v_total"] > 0)
                 t = pstate["v_total"] + pstate["a_total"]
                 d = pstate["v_done"] + pstate["a_done"]
-            if on_progress and t:
+            if on_progress and ready and t:
                 on_progress(d, t)
         return cb
 

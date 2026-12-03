@@ -216,6 +216,15 @@ class DownloadThread(QThread):
                 self._jobs.extend(jobs)
             return True
 
+    def cancel_if_queued(self, job_id):
+        """若任务仍在排队（不是正在跑的那一个），原子移除并返回 True；若正在运行则返回 False。"""
+        with self._lock:
+            if self._current == job_id:
+                return False
+            self._skip.add(job_id)
+            self._jobs = collections.deque(x for x in self._jobs if x["id"] != job_id)
+            return True
+
     def cancel_job(self, job_id):
         with self._lock:
             self._skip.add(job_id)
@@ -266,6 +275,8 @@ class DownloadThread(QThread):
                     continue
                 self._current = job["id"]
                 self._cancel_current = False
+            if getattr(self._client, "_aborted", False):
+                self._client = core.BiliClient(cookie=self.cookie, proxy=self.proxy or None)
             try:
                 self._run_job(job, ffmpeg)
             except Exception as e:
@@ -1904,13 +1915,13 @@ class MainWindow(QMainWindow):
                 self.list.scrollTo(self.model.index(r))
 
     def _on_job_title(self, jid, title):
-        job = self.model.get(jid)
+        job = self._owns(jid)
         if job and title:
             job["title"] = title
             self.model.touch(jid)
 
     def _on_job_quality(self, jid, qlabel):
-        job = self.model.get(jid)
+        job = self._owns(jid)
         if job and qlabel:
             job["resolved_quality"] = qlabel
             self.model.touch(jid)
@@ -1950,20 +1961,21 @@ class MainWindow(QMainWindow):
             self._anim_timer.start()
 
     def _on_job_done(self, jid, path):
-        job = self.model.get(jid)
-        if job:
-            size = 0
-            try:
-                if os.path.isfile(path):
-                    size = os.path.getsize(path)
-            except OSError:
-                pass
-            job.update(state="done", path=path, size=size, shown=100.0, target=100.0,
-                       speed=0, done_t=time.monotonic(), owner=None)
-            self.model.touch(jid)
-            self._apply_queue_filter()
-            if not self._anim_timer.isActive():
-                self._anim_timer.start()
+        job = self._owns(jid)
+        if not job:
+            return
+        size = 0
+        try:
+            if os.path.isfile(path):
+                size = os.path.getsize(path)
+        except OSError:
+            pass
+        job.update(state="done", path=path, size=size, shown=100.0, target=100.0,
+                   speed=0, done_t=time.monotonic(), owner=None)
+        self.model.touch(jid)
+        self._apply_queue_filter()
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
         self.append_log("完成：%s" % path)
         self._refresh_summary()
         self._maybe_all_done()
@@ -2206,7 +2218,7 @@ class MainWindow(QMainWindow):
         self.model.touch(jid)
         self._pending = [j for j in self._pending if j["id"] != jid]
         if self.dl_thread is not None:
-            if self.dl_thread._current == jid:
+            if not self.dl_thread.cancel_if_queued(jid):
                 t = self.dl_thread
                 self.dl_thread = None
                 # 整条旧线程作废：清空它的队列，剩下的等待任务交给新线程，
@@ -2217,8 +2229,6 @@ class MainWindow(QMainWindow):
                 waiting = [j for j in self.model.jobs if j["state"] == "wait"]
                 if waiting:
                     self._spawn(waiting)
-            else:
-                self.dl_thread.cancel_job(jid)
         self._apply_queue_filter()
         self.list.viewport().update()
         self._refresh_summary()

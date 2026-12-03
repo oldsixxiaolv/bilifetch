@@ -6,7 +6,7 @@ on:
       tag:
         description: "Release tag to upload assets to"
         required: false
-        default: "v1.2.1"
+        default: "v1.2.2"
   push:
     tags:
       - "v*"

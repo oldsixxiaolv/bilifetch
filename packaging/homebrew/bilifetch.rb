@@ -9,8 +9,8 @@
 # 所以不会出现"无法验证开发者"的弹窗。
 
 cask "bilifetch" do
-  version "1.2.1"
-  sha256 "999c175b479688983a599e48860805c106a74dcb1a692f4becc6c93268ad88f3"
+  version "1.2.2"
+  sha256 "b88ffa62980a00d5c564b839b4895b809f7fbdeda4a682db327c7dddada17333"
 
   url "https://github.com/oldsixxiaolv/bilifetch/releases/download/v#{version}/BiliFetch-#{version}-macOS.dmg"
   name "BiliFetch"

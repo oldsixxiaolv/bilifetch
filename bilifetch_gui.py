@@ -1414,8 +1414,8 @@ class MainWindow(QMainWindow):
         self.break_bar = BreakUiBar(central)
         self.break_bar.modeChanged.connect(self._apply_break_ui_mode)
 
-        self.setMinimumSize(760, 600)
-        self.resize(920, 720)
+        self.setMinimumSize(640, 480)
+        self._fit_to_screen(920, 720)
 
         self._anim_timer = QTimer(self)
         self._anim_timer.setTimerType(Qt.PreciseTimer)
@@ -2333,8 +2333,23 @@ class MainWindow(QMainWindow):
         if geo:
             try:
                 self.restoreGeometry(QByteArray.fromBase64(geo.encode()))
+                if not (self.isMaximized() or self.isFullScreen()):
+                    self._fit_to_screen()
             except Exception:
                 pass
+
+    def _fit_to_screen(self, w=None, h=None):
+        """窗口不超过当前屏幕可用区域的 85%（小屏 / Windows 高缩放下不会被撑满甚至超出屏幕）。"""
+        scr = QApplication.primaryScreen()
+        if self.windowHandle() is not None and self.windowHandle().screen() is not None:
+            scr = self.windowHandle().screen()
+        w = w or self.width()
+        h = h or self.height()
+        if scr is not None:
+            ag = scr.availableGeometry()
+            w = min(w, int(ag.width() * 0.85))
+            h = min(h, int(ag.height() * 0.85))
+        self.resize(max(self.minimumWidth(), w), max(self.minimumHeight(), h))
 
     def _save_settings(self):
         try:

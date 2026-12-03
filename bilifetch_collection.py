@@ -23,8 +23,9 @@ _PATTERNS = [
     (re.compile(r"space\.bilibili\.com/(\d+)/lists/(\d+)\?type=season"), "season"),
     (re.compile(r"space\.bilibili\.com/(\d+)/lists/(\d+)\?type=series"), "series"),
     (re.compile(r"space\.bilibili\.com/(\d+)/channel/seriesdetail\?sid=(\d+)"), "auto"),
+    (re.compile(r"space\.bilibili\.com/(\d+)/channel/collectiondetail\?(?:[^#]*&)?sid=(\d+)"), "season"),
     (re.compile(r"space\.bilibili\.com/(\d+)/lists/(\d+)"), "auto"),
-    (re.compile(r"space\.bilibili\.com/(\d+)/favlist\?fid=(\d+)"), "fav"),
+    (re.compile(r"space\.bilibili\.com/(\d+)/favlist\?(?:[^#]*&)?fid=(\d+)"), "fav"),
     (re.compile(r"bilibili\.com/bangumi/play/ss(\d+)"), "ss"),
     (re.compile(r"bilibili\.com/bangumi/play/ep(\d+)"), "ep"),
 ]

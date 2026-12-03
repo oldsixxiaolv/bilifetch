@@ -207,12 +207,15 @@ class DownloadThread(QThread):
                 return False
             for j in jobs:
                 self._skip.discard(j["id"])
+                # 暂停后又继续：队列里可能还留着旧条目，先剔掉，避免同一任务被下载两遍
+                self._jobs = collections.deque(x for x in self._jobs if x["id"] != j["id"])
                 self._jobs.append(j)
             return True
 
     def cancel_job(self, job_id):
         with self._lock:
             self._skip.add(job_id)
+            self._jobs = collections.deque(x for x in self._jobs if x["id"] != job_id)
             running = self._current == job_id
             if running:
                 self._cancel_current = True
@@ -2198,7 +2201,9 @@ class MainWindow(QMainWindow):
             if self.dl_thread._current == jid:
                 t = self.dl_thread
                 self.dl_thread = None
-                t.cancel_job(jid)
+                # 整条旧线程作废：清空它的队列，剩下的等待任务交给新线程，
+                # 否则旧线程会在暂停后继续下载排在后面的任务（重复下载、进度错乱）
+                t.cancel_all()
                 if t not in self._old_threads:
                     self._old_threads.append(t)
                 waiting = [j for j in self.model.jobs if j["state"] == "wait"]

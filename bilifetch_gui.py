@@ -2144,6 +2144,9 @@ class MainWindow(QMainWindow):
         self._refresh_summary()
 
     def _on_row_action(self, kind, job):
+        job = self.model.get(job["id"]) if job else None
+        if not job:
+            return
         if kind == "reveal" and job.get("path"):
             reveal_in_file_manager(job["path"])
         elif kind == "retry":
@@ -2152,13 +2155,16 @@ class MainWindow(QMainWindow):
             self._cancel_job(job)
 
     def _on_key_delete_job(self, job):
+        job = self.model.get(job["id"]) if job else None
+        if not job:
+            return
         if job["state"] in ("wait", "run", "merge"):
             self._cancel_job(job)
         else:
             self._remove_job(job)
 
     def _on_double_click(self, ix):
-        job = ix.data(QueueModel.JobRole)
+        job = self.model.jobs[ix.row()] if (ix.isValid() and 0 <= ix.row() < len(self.model.jobs)) else None
         if job and job["state"] == "done" and job.get("path"):
             reveal_in_file_manager(job["path"])
         elif job and job["state"] in ("fail", "cancel", "pause"):
@@ -2166,7 +2172,7 @@ class MainWindow(QMainWindow):
 
     def _on_context_menu(self, pos):
         ix = self.list.indexAt(pos)
-        job = ix.data(QueueModel.JobRole) if ix.isValid() else None
+        job = self.model.jobs[ix.row()] if (ix.isValid() and 0 <= ix.row() < len(self.model.jobs)) else None
         menu = QMenu(self)
         if job:
             st = job["state"]
@@ -2197,7 +2203,12 @@ class MainWindow(QMainWindow):
             menu.exec_(self.list.viewport().mapToGlobal(pos))
 
     def _retry(self, jobs):
-        for job in jobs:
+        real_jobs = []
+        for j in jobs:
+            job = self.model.get(j["id"]) if j else None
+            if not job:
+                continue
+            real_jobs.append(job)
             was_paused = (job["state"] == "pause" and job.get("shown", 0.0) > 0)
             if was_paused:
                 job.update(state="wait", error="", speed=0, resuming=True)
@@ -2205,12 +2216,17 @@ class MainWindow(QMainWindow):
                 job.update(state="wait", shown=0.0, target=0.0, error="", speed=0,
                            part=0, resuming=False)
             self.model.touch(job["id"])
+        if not real_jobs:
+            return
         self._apply_queue_filter()
         self.list.viewport().update()
-        self._submit(list(jobs), front=True)
+        self._submit(real_jobs, front=True)
         self._refresh_summary()
 
     def _cancel_job(self, job):
+        job = self.model.get(job["id"]) if job else None
+        if not job:
+            return
         jid = job["id"]
         job["state"] = "pause"
         job["speed"] = 0

@@ -200,16 +200,20 @@ class DownloadThread(QThread):
         self._current = None
         self._client = None
 
-    def add(self, jobs):
-        """加任务。线程已经在收尾（不再接活）时返回 False。"""
+    def add(self, jobs, front=False):
+        """加任务。线程已经在收尾（不再接活）时返回 False。front=True 插到队首（继续下载优先）。"""
         with self._lock:
             if self._closed or self._cancel_all:
                 return False
-            for j in jobs:
-                self._skip.discard(j["id"])
-                # 暂停后又继续：队列里可能还留着旧条目，先剔掉，避免同一任务被下载两遍
-                self._jobs = collections.deque(x for x in self._jobs if x["id"] != j["id"])
-                self._jobs.append(j)
+            ids = {j["id"] for j in jobs}
+            # 暂停后又继续：队列里可能还留着旧条目，先剔掉，避免同一任务被下载两遍
+            self._jobs = collections.deque(x for x in self._jobs if x["id"] not in ids)
+            self._skip -= ids
+            if front:
+                for j in reversed(jobs):
+                    self._jobs.appendleft(j)
+            else:
+                self._jobs.extend(jobs)
             return True
 
     def cancel_job(self, job_id):
@@ -1824,18 +1828,32 @@ class MainWindow(QMainWindow):
         if len(jobs) > 1 or self.dl_thread is not None:
             self.toast.show_message("已加入下载队列：%d 个" % len(jobs), kind="ok")
 
-    def _submit(self, jobs):
+    def _submit(self, jobs, front=False):
         t = self.dl_thread
-        if t is not None and t.add(jobs):
+        if t is not None and t.add(jobs, front=front):
+            for j in jobs:
+                j["owner"] = t
             return
         if t is not None and t.isRunning():
             self._pending.extend(jobs)
             return
         self._spawn(jobs)
 
+    def _owns(self, jid):
+        """线程信号只认「当前负责这个任务」的线程，暂停/取消后旧线程的残余信号一律忽略。"""
+        job = self.model.get(jid)
+        if not job:
+            return None
+        t = self.sender()
+        if t is None:
+            t = self.dl_thread
+        return job if job.get("owner") is t else None
+
     def _spawn(self, jobs):
         t = DownloadThread(self._cookie, self._proxy, threads=16)
         t.add(jobs)
+        for j in jobs:
+            j["owner"] = t
         t.log_line.connect(self.append_log)
         t.job_started.connect(self._on_job_started)
         t.job_title.connect(self._on_job_title)
@@ -1869,9 +1887,7 @@ class MainWindow(QMainWindow):
 
     # ---- 线程信号 ----
     def _on_job_started(self, jid):
-        if self.sender() is not None and self.sender() is not self.dl_thread:
-            return
-        job = self.model.get(jid)
+        job = self._owns(jid)
         if job:
             resuming = job.pop("resuming", False)
             shown = job.get("shown", 0.0) if resuming else 0.0
@@ -1900,19 +1916,15 @@ class MainWindow(QMainWindow):
             self.model.touch(jid)
 
     def _on_job_part(self, jid, k, n):
-        if self.sender() is not None and self.sender() is not self.dl_thread:
-            return
-        job = self.model.get(jid)
-        if job:
+        job = self._owns(jid)
+        if job and job["state"] not in ("pause", "cancel"):
             job.update(part=k, parts=n, state="run")
             self._samples.pop(jid, None)
             self.model.touch(jid)
 
     def _on_job_stage(self, jid, stage):
-        if self.sender() is not None and self.sender() is not self.dl_thread:
-            return
-        job = self.model.get(jid)
-        if not job:
+        job = self._owns(jid)
+        if not job or job["state"] in ("pause", "cancel"):
             return
         if stage in ("合并", "转封装"):
             job["state"] = "merge"
@@ -1924,10 +1936,8 @@ class MainWindow(QMainWindow):
         self.model.touch(jid)
 
     def _on_job_progress(self, jid, done, total):
-        if self.sender() is not None and self.sender() is not self.dl_thread:
-            return
-        job = self.model.get(jid)
-        if not job or not total:
+        job = self._owns(jid)
+        if not job or not total or job["state"] in ("pause", "cancel"):
             return
         frac = max(0.0, min(1.0, done / total))
         n = job.get("parts", 1)
@@ -1949,7 +1959,7 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
             job.update(state="done", path=path, size=size, shown=100.0, target=100.0,
-                       speed=0, done_t=time.monotonic())
+                       speed=0, done_t=time.monotonic(), owner=None)
             self.model.touch(jid)
             self._apply_queue_filter()
             if not self._anim_timer.isActive():
@@ -1959,10 +1969,8 @@ class MainWindow(QMainWindow):
         self._maybe_all_done()
 
     def _on_job_failed(self, jid, msg):
-        if self.sender() is not None and self.sender() is not self.dl_thread:
-            return
-        job = self.model.get(jid)
-        if job:
+        job = self._owns(jid)
+        if job and job["state"] not in ("pause", "cancel"):
             job.update(state="fail", error=msg.splitlines()[0][:200] if msg else "下载失败",
                        speed=0)
             self.model.touch(jid)
@@ -1971,11 +1979,9 @@ class MainWindow(QMainWindow):
         self._maybe_all_done()
 
     def _on_job_cancelled(self, jid):
-        if self.sender() is not None and self.sender() is not self.dl_thread:
-            return
-        job = self.model.get(jid)
-        if job and job["state"] not in ("wait", "run", "done"):
-            job.update(state="pause", speed=0)
+        job = self._owns(jid)
+        if job and job["state"] not in ("done", "fail"):
+            job.update(state="pause", speed=0, owner=None)
             self.model.touch(jid)
             self._apply_queue_filter()
         self._refresh_summary()
@@ -2095,6 +2101,7 @@ class MainWindow(QMainWindow):
             if job["state"] in ("wait", "run", "merge"):
                 job["state"] = "pause"
                 job["speed"] = 0
+                job["owner"] = None
                 paused_count += 1
         self._pending = []
         if self.dl_thread is not None:
@@ -2188,13 +2195,14 @@ class MainWindow(QMainWindow):
             self.model.touch(job["id"])
         self._apply_queue_filter()
         self.list.viewport().update()
-        self._submit(list(jobs))
+        self._submit(list(jobs), front=True)
         self._refresh_summary()
 
     def _cancel_job(self, job):
         jid = job["id"]
         job["state"] = "pause"
         job["speed"] = 0
+        job["owner"] = None
         self.model.touch(jid)
         self._pending = [j for j in self._pending if j["id"] != jid]
         if self.dl_thread is not None:

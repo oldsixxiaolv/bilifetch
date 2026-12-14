@@ -207,6 +207,7 @@ class BiliClient:
         self._active_lock = threading.Lock()
         # 探速结果缓存（按域名）：视频流探过的，音频流直接复用
         self._probe_cache = {}
+        self._probe_lock = threading.Lock()
 
     # ---------- 取消 ----------
     def cancel(self):
@@ -451,12 +452,12 @@ class BiliClient:
     # ---------- 下载 ----------
 
     def download(self, urls, dest, referer="https://www.bilibili.com/", threads=16, cdn="",
-                 on_progress=None, should_stop=None):
+                 on_progress=None, on_log=None, should_stop=None):
         """多线程分段下载（带多 CDN 镜像探速排序与分段级无缝故障切换）。"""
         if isinstance(urls, str):
             urls = [urls]
         urls = self._expand_candidates(urls, cdn)
-        ranked = self._rank_cdns(urls, referer, should_stop=should_stop)
+        ranked = self._rank_cdns(urls, referer, should_stop=should_stop, on_log=on_log)
         order = ranked if ranked else urls
         self._download_split(order, dest, referer, threads, on_progress, should_stop)
 
@@ -477,12 +478,20 @@ class BiliClient:
                 out.append(u)
         return out
 
-    def _rank_cdns(self, urls, referer, should_stop=None):
-        """并行探测候选镜像，按实测传输速度从高到低排序返回可用镜像列表。"""
+    def _rank_cdns(self, urls, referer, should_stop=None, on_log=None):
+        """并行探测候选镜像（按域名去重 + 硬超时），按实测速度从高到低排序返回可用镜像列表。"""
         if not urls:
             return []
 
         cache = self._probe_cache
+        # 按域名去重，每个镜像域名只测 1 条 URL（避免 20+ 条重复探测）
+        probe_urls = []
+        seen_hosts = set()
+        for u in urls:
+            h = urlparse(u).netloc
+            if h and h not in seen_hosts:
+                seen_hosts.add(h)
+                probe_urls.append(u)
 
         def probe(u):
             if self._aborted or (should_stop and should_stop()):
@@ -492,54 +501,78 @@ class BiliClient:
                 sp = cache[host]
                 return (sp, u) if sp > 0 else None
             try:
-                resp = self.session.get(u, headers=self._range_headers(referer, 0, 192 * 1024),
-                                        stream=True, timeout=(2.0, 2.0))
+                resp = self.session.get(u, headers=self._range_headers(referer, 0, 128 * 1024),
+                                        stream=True, timeout=(1.5, 1.5))
                 self._track(resp)
                 try:
                     if resp.status_code not in (200, 206):
                         cache[host] = -1.0
                         return None
-                    t = time.time()
+                    t0 = time.monotonic()
                     n = 0
                     for c in resp.iter_content(1 << 15):
                         if self._aborted or (should_stop and should_stop()):
                             return None
                         n += len(c)
+                        if time.monotonic() - t0 >= 1.2:
+                            break
                 finally:
                     self._untrack(resp)
                     resp.close()
                 if n <= 0:
                     return None
-                speed = n / max(time.time() - t, 0.01)
+                speed = n / max(time.monotonic() - t0, 0.01)
                 cache[host] = speed
                 return (speed, u)
             except Exception:
                 return None
 
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        scored = []
-        pool = ThreadPoolExecutor(max_workers=min(10, len(urls)))
-        try:
-            futures = [pool.submit(probe, u) for u in urls]
-            for fut in as_completed(futures):
-                if self._aborted or (should_stop and should_stop()):
-                    raise Cancelled()
-                res = fut.result()
-                if res:
-                    scored.append(res)
-                    if res[0] > 6e6 and len(scored) >= 2:
-                        break
-        finally:
-            try:
-                pool.shutdown(wait=False, cancel_futures=True)
-            except TypeError:
-                pool.shutdown(wait=False)
+        from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
+        with self._probe_lock:
+            scored = []
+            need_probe = []
+            for u in probe_urls:
+                h = urlparse(u).netloc
+                if h in cache:
+                    if cache[h] > 0:
+                        scored.append((cache[h], u))
+                else:
+                    need_probe.append(u)
+            if need_probe:
+                pool = ThreadPoolExecutor(max_workers=min(8, len(need_probe)))
+                try:
+                    futures = [pool.submit(probe, u) for u in need_probe]
+                    for fut in as_completed(futures, timeout=2.5):
+                        if self._aborted or (should_stop and should_stop()):
+                            raise Cancelled()
+                        try:
+                            res = fut.result(timeout=0.1)
+                        except Exception:
+                            res = None
+                        if res:
+                            scored.append(res)
+                            if (res[0] > 2e6 and len(scored) >= 1) or len(scored) >= 3:
+                                break
+                except FuturesTimeout:
+                    pass
+                finally:
+                    try:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                    except TypeError:
+                        pool.shutdown(wait=False)
 
         scored.sort(key=lambda x: x[0], reverse=True)
-        fast_urls = [u for _sp, u in scored]
-        if fast_urls:
-            log("    CDN 镜像：%s  探速 %.2f MB/s（共 %d 个可用节点）" %
-                (urlparse(fast_urls[0]).netloc, scored[0][0] / 1e6, len(fast_urls)))
+        # 按测速结果把所有候选 URL 排序（同一域名下的所有 URL 继承该域名速度）
+        host_speed = {urlparse(u).netloc: sp for sp, u in scored}
+        fast_urls = sorted([u for u in urls if urlparse(u).netloc in host_speed],
+                           key=lambda u: host_speed[urlparse(u).netloc], reverse=True)
+        if fast_urls and scored:
+            msg = "CDN 镜像：%s  探速 %.2f MB/s（共 %d 个可用节点）" % (
+                urlparse(fast_urls[0]).netloc, scored[0][0] / 1e6, len(scored))
+            if on_log:
+                on_log(msg)
+            else:
+                log("    " + msg)
         rest = [u for u in urls if u not in fast_urls and cache.get(urlparse(u).netloc, 0) >= 0]
         return fast_urls + rest
 
@@ -802,7 +835,7 @@ class Progress:
         self.last_cb = 0.0
         self.t0 = time.time()
         self.callback = callback
-        if self.callback and self.total and already > 0:
+        if self.callback and self.total:
             self.last_cb = self.t0
             self.callback(self.done, self.total)
 
@@ -975,20 +1008,19 @@ def download_episode(client, bvid, cid, name, out_dir, quality=0, threads=16, cd
         return cb
 
     def _dl_v():
-        if on_stage:
-            on_stage("视频流")
         say("下载视频流 (%sx%s)" % (vstream.get("width"), vstream.get("height")))
         client.download(media_url(vstream), vfile, referer="https://www.bilibili.com/",
                         threads=threads, cdn=cdn, on_progress=_make_cb("v"),
-                        should_stop=should_stop)
+                        on_log=say, should_stop=should_stop)
 
     def _dl_a():
-        if on_stage:
-            on_stage("音频流")
         say("下载音频流")
         client.download(media_url(astream), afile, referer="https://www.bilibili.com/",
                         threads=threads, cdn=cdn, on_progress=_make_cb("a"),
-                        should_stop=should_stop)
+                        on_log=say, should_stop=should_stop)
+
+    if on_stage:
+        on_stage("连接中")
 
     def _run(fn, box):
         """在线程里跑 fn，出错记下来（线程里的异常不会自己冒泡出去）。"""
